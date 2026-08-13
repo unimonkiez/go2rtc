@@ -115,10 +115,19 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
 			Codecs:    []*core.Codec{acodec},
 		})
 
+		// The speaker (sendonly) codec is not always the same as the mic codec.
+		// cs2 cameras like the C302N stream Opus from the mic, but their speaker
+		// expects G.711 A-law (reported as "g711a" via cmdGetAudioFormat). Only
+		// models with SpeakerCodec()==codecOPUS (e.g. C300) use Opus for the speaker.
+		speaker := acodec.Clone()
+		if acodec.Name == core.CodecOpus && client.SpeakerCodec() != codecOPUS {
+			speaker = &core.Codec{Name: core.CodecPCMA, ClockRate: 16000}
+		}
+
 		medias = append(medias, &core.Media{
 			Kind:      core.KindAudio,
 			Direction: core.DirectionSendonly,
-			Codecs:    []*core.Codec{acodec.Clone()},
+			Codecs:    []*core.Codec{speaker},
 		})
 	}
 

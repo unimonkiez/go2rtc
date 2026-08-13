@@ -36,9 +36,10 @@ func (p *Producer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 				}
 			}
 		} else {
+			// 40ms of 8-bit A-law at the negotiated rate (e.g. 16000 -> 640 bytes)
+			size := int(track.Codec.ClockRate) * 40 / 1000
 			sender.Handler = func(pkt *rtp.Packet) {
 				buf = append(buf, pkt.Payload...)
-				const size = 8000 * 0.040 // 8bit 40 ms
 				for len(buf) >= size {
 					p.Send += size
 					_ = p.client.WriteAudio(codecPCMA, buf[:size])

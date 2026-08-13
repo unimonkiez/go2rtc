@@ -13,7 +13,11 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/tutk"
 	"github.com/AlexxIT/go2rtc/pkg/xiaomi/crypto"
 	"github.com/AlexxIT/go2rtc/pkg/xiaomi/miss/cs2"
+	"github.com/rs/zerolog"
 )
+
+// Log is wired from internal/xiaomi so diagnostics reach /api/log.
+var Log = zerolog.Nop()
 
 const (
 	codecH264 = 4
@@ -77,8 +81,10 @@ func NewClient(rawURL string) (*Client, error) {
 
 type Client struct {
 	Conn
-	key   []byte
-	model string
+	key        []byte
+	model      string
+	audioFlags uint32 // flags (sample rate etc.) from the camera's own audio packets
+	dbgWrite   int
 }
 
 const (
@@ -252,6 +258,11 @@ func (c *Client) ReadPacket() (*Packet, error) {
 		pkt.Timestamp = binary.LittleEndian.Uint64(hdr[16:])
 	}
 
+	// mirror the camera's own audio flags onto the speaker backchannel
+	if pkt.CodecID >= codecPCM && pkt.Flags != 0 {
+		c.audioFlags = pkt.Flags
+	}
+
 	return pkt, nil
 }
 
@@ -266,7 +277,13 @@ func (c *Client) WriteAudio(codecID uint32, payload []byte) error {
 	header := make([]byte, hdrSize)
 	binary.LittleEndian.PutUint32(header, n)
 	binary.LittleEndian.PutUint32(header[4:], codecID)
+	binary.LittleEndian.PutUint32(header[12:], c.audioFlags)                   // mirror camera's audio flags
 	binary.LittleEndian.PutUint64(header[16:], uint64(time.Now().UnixMilli())) // not really necessary
+	if c.dbgWrite < 4 {
+		c.dbgWrite++
+		Log.Warn().Str("hdr", hex.EncodeToString(header)).Uint32("codec", codecID).
+			Uint32("flags", c.audioFlags).Int("n", int(n)).Msg("[miss] WRITE audio pkt")
+	}
 	return c.Conn.WritePacket(header, payload)
 }
 
