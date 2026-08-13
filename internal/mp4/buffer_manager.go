@@ -74,7 +74,7 @@ func (m *BufferManager) startBufferConsumer(streamName string, buffer *StreamBuf
 		}
 	}
 
-	// Create consumer with default medias
+	// Use comprehensive medias (like mp4=all) to support all audio codecs
 	medias := []*core.Media{
 		{
 			Kind:      core.KindVideo,
@@ -89,6 +89,12 @@ func (m *BufferManager) startBufferConsumer(streamName string, buffer *StreamBuf
 			Direction: core.DirectionSendonly,
 			Codecs: []*core.Codec{
 				{Name: core.CodecAAC},
+				{Name: core.CodecPCMA},
+				{Name: core.CodecPCMU},
+				{Name: core.CodecPCM},
+				{Name: core.CodecPCML},
+				{Name: core.CodecOpus},
+				{Name: core.CodecMP3},
 			},
 		},
 	}
