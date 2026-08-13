@@ -8,6 +8,7 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/h264"
 	"github.com/AlexxIT/go2rtc/pkg/h265"
+	pkgmp4 "github.com/AlexxIT/go2rtc/pkg/mp4"
 	"github.com/pion/rtp"
 )
 
@@ -28,7 +29,7 @@ type StreamBuffer struct {
 	running   bool
 
 	// muxer for creating MP4 fragments
-	muxer *Muxer
+	muxer *pkgmp4.Muxer
 }
 
 // NewStreamBuffer creates a new buffer with the specified max age
@@ -36,7 +37,7 @@ func NewStreamBuffer(maxAge time.Duration) *StreamBuffer {
 	return &StreamBuffer{
 		fragments: make([]fragment, 0, 1000), // pre-allocate for efficiency
 		maxAge:    maxAge,
-		muxer:     &Muxer{},
+		muxer:     &pkgmp4.Muxer{},
 	}
 }
 
