@@ -24,6 +24,7 @@ func Init() {
 
 	api.HandleFunc("api/frame.mp4", handlerKeyframe)
 	api.HandleFunc("api/stream.mp4", handlerMP4)
+	api.HandleFunc("api/buffer.mp4", handlerBuffer)
 }
 
 var log zerolog.Logger
@@ -143,4 +144,51 @@ func handlerMP4(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	_, _ = cons.WriteTo(w)
+}
+
+func handlerBuffer(w http.ResponseWriter, r *http.Request) {
+	log.Trace().Msgf("[mp4] %s %+v", r.Method, r.Header)
+
+	query := r.URL.Query()
+	src := query.Get("src")
+	if src == "" {
+		http.Error(w, "src parameter required", http.StatusBadRequest)
+		return
+	}
+
+	duration := 5 // default 5 seconds
+	if d := query.Get("duration"); d != "" {
+		if v, err := strconv.Atoi(d); err == nil && v > 0 {
+			duration = v
+		}
+	}
+
+	// Get or create buffer for this stream
+	buffer := bufferManager.GetBuffer(src)
+
+	// Wait for buffer to have data (up to 10 seconds)
+	if !buffer.WaitForData(10 * time.Second) {
+		http.Error(w, "no buffered data available yet (stream may not be active)", http.StatusServiceUnavailable)
+		return
+	}
+
+	// Get the buffered data
+	init, data, codecs := buffer.GetLastNSeconds(duration)
+	if init == nil {
+		http.Error(w, "no buffered data available yet", http.StatusServiceUnavailable)
+		return
+	}
+
+	// Write response
+	header := w.Header()
+	header.Set("Content-Type", mp4.ContentType(codecs))
+	header.Set("Content-Length", strconv.Itoa(len(init)+len(data)))
+
+	if filename := query.Get("filename"); filename != "" {
+		header.Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	}
+
+	// Write init and data
+	w.Write(init)
+	w.Write(data)
 }
