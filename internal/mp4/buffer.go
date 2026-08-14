@@ -14,32 +14,28 @@ import (
 	"github.com/pion/rtp"
 )
 
-// fragment represents a single MP4 fragment (moof+mdat) with metadata
-type fragment struct {
+// packet represents a raw RTP packet with metadata
+type packet struct {
 	timestamp time.Time
-	data      []byte
-	isKey     bool // true if this fragment starts with a keyframe (for video)
+	packet    *rtp.Packet
+	trackID   byte
+	isKey     bool
 }
 
-// StreamBuffer maintains a circular buffer of MP4 fragments for a stream
+// StreamBuffer maintains a circular buffer of RTP packets for a stream
 type StreamBuffer struct {
-	mu        sync.RWMutex
-	init      []byte       // MP4 init segment (ftyp + moov)
-	fragments []fragment   // circular buffer of fragments
-	maxAge    time.Duration // how long to keep fragments
-	codecs    []*core.Codec
-	running   bool
-
-	// muxer for creating MP4 fragments
-	muxer *pkgmp4.Muxer
+	mu       sync.RWMutex
+	packets  []packet      // circular buffer of packets
+	maxAge   time.Duration // how long to keep packets
+	codecs   []*core.Codec
+	running  bool
 }
 
 // NewStreamBuffer creates a new buffer with the specified max age
 func NewStreamBuffer(maxAge time.Duration) *StreamBuffer {
 	return &StreamBuffer{
-		fragments: make([]fragment, 0, 1000), // pre-allocate for efficiency
-		maxAge:    maxAge,
-		muxer:     &pkgmp4.Muxer{},
+		packets: make([]packet, 0, 1000), // pre-allocate for efficiency
+		maxAge:  maxAge,
 	}
 }
 
@@ -48,45 +44,30 @@ func (b *StreamBuffer) AddTrack(codec *core.Codec) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	b.muxer.AddTrack(codec)
 	b.codecs = append(b.codecs, codec)
-	// Init will be generated lazily when first fragment is added
 }
 
-// AddFragment stores a fragment in the buffer
-func (b *StreamBuffer) AddFragment(trackID byte, packet *rtp.Packet, isKey bool) {
+// AddPacket stores an RTP packet in the buffer
+func (b *StreamBuffer) AddPacket(trackID byte, pkt *rtp.Packet, isKey bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	// Generate init segment lazily (after all tracks have been added)
-	if b.init == nil && len(b.codecs) > 0 {
-		init, err := b.muxer.GetInit()
-		if err == nil {
-			b.init = init
-		}
-	}
-	if b.init == nil {
-		return // init not ready yet
-	}
-
-	// Generate MP4 fragment
-	data := b.muxer.GetPayload(trackID, packet)
-
 	// Add to buffer
-	b.fragments = append(b.fragments, fragment{
+	b.packets = append(b.packets, packet{
 		timestamp: time.Now(),
-		data:      data,
+		packet:    pkt,
+		trackID:   trackID,
 		isKey:     isKey,
 	})
 
-	// Clean old fragments
+	// Clean old packets
 	cutoff := time.Now().Add(-b.maxAge)
 	i := 0
-	for i < len(b.fragments) && b.fragments[i].timestamp.Before(cutoff) {
+	for i < len(b.packets) && b.packets[i].timestamp.Before(cutoff) {
 		i++
 	}
 	if i > 0 {
-		b.fragments = b.fragments[i:]
+		b.packets = b.packets[i:]
 	}
 }
 
@@ -95,7 +76,7 @@ func (b *StreamBuffer) WaitForData(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		b.mu.RLock()
-		hasData := b.init != nil && len(b.fragments) > 0
+		hasData := len(b.codecs) > 0 && len(b.packets) > 0
 		b.mu.RUnlock()
 		if hasData {
 			return true
@@ -111,7 +92,7 @@ func (b *StreamBuffer) GetLastNSeconds(seconds int) (init []byte, fragments []by
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
-	if b.init == nil || len(b.fragments) == 0 {
+	if len(b.codecs) == 0 || len(b.packets) == 0 {
 		return nil, nil, nil
 	}
 
@@ -119,29 +100,29 @@ func (b *StreamBuffer) GetLastNSeconds(seconds int) (init []byte, fragments []by
 
 	// Find the first keyframe at or before the cutoff
 	startIdx := -1
-	for i := 0; i < len(b.fragments); i++ {
-		if b.fragments[i].timestamp.Before(cutoff) {
+	for i := 0; i < len(b.packets); i++ {
+		if b.packets[i].timestamp.Before(cutoff) {
 			continue
 		}
-		// Found first fragment in time window
+		// Found first packet in time window
 		// Now find the last keyframe before this point
 		for j := i; j >= 0; j-- {
-			if b.fragments[j].isKey {
+			if b.packets[j].isKey {
 				startIdx = j
 				break
 			}
 		}
 		if startIdx == -1 {
-			// No keyframe found, start from first fragment in window
+			// No keyframe found, start from first packet in window
 			startIdx = i
 		}
 		break
 	}
 
 	if startIdx == -1 {
-		// No fragments in time window, return all fragments from last keyframe
-		for i := len(b.fragments) - 1; i >= 0; i-- {
-			if b.fragments[i].isKey {
+		// No packets in time window, return all packets from last keyframe
+		for i := len(b.packets) - 1; i >= 0; i-- {
+			if b.packets[i].isKey {
 				startIdx = i
 				break
 			}
@@ -151,16 +132,31 @@ func (b *StreamBuffer) GetLastNSeconds(seconds int) (init []byte, fragments []by
 		}
 	}
 
-	// Concatenate fragments
-	var buf bytes.Buffer
-	for i := startIdx; i < len(b.fragments); i++ {
-		buf.Write(b.fragments[i].data)
+	// Create a fresh muxer for clean timestamps
+	muxer := &pkgmp4.Muxer{}
+	for _, codec := range b.codecs {
+		muxer.AddTrack(codec)
+	}
+	muxer.Reset()
+
+	// Generate init segment
+	initBytes, err := muxer.GetInit()
+	if err != nil {
+		return nil, nil, nil
 	}
 
-	return b.init, buf.Bytes(), b.codecs
+	// Mux packets starting from startIdx
+	var buf bytes.Buffer
+	for i := startIdx; i < len(b.packets); i++ {
+		p := b.packets[i]
+		fragment := muxer.GetPayload(p.trackID, p.packet)
+		buf.Write(fragment)
+	}
+
+	return initBytes, buf.Bytes(), b.codecs
 }
 
-// BufferConsumer is a consumer that writes MP4 fragments to a StreamBuffer
+// BufferConsumer is a consumer that writes RTP packets to a StreamBuffer
 type BufferConsumer struct {
 	core.Connection
 	buffer *StreamBuffer
@@ -184,7 +180,7 @@ func (c *BufferConsumer) AddTrack(media *core.Media, _ *core.Codec, track *core.
 	trackID := byte(len(c.Senders))
 	codec := track.Codec.Clone()
 
-	// Add track to buffer's muxer
+	// Add track to buffer
 	c.buffer.AddTrack(codec)
 
 	handler := core.NewSender(media, codec)
@@ -201,7 +197,7 @@ func (c *BufferConsumer) AddTrack(media *core.Media, _ *core.Codec, track *core.
 			}
 
 			c.mu.Lock()
-			c.buffer.AddFragment(trackID, packet, isKey)
+			c.buffer.AddPacket(trackID, packet, isKey)
 			c.mu.Unlock()
 		}
 
@@ -222,7 +218,7 @@ func (c *BufferConsumer) AddTrack(media *core.Media, _ *core.Codec, track *core.
 			}
 
 			c.mu.Lock()
-			c.buffer.AddFragment(trackID, packet, isKey)
+			c.buffer.AddPacket(trackID, packet, isKey)
 			c.mu.Unlock()
 		}
 
@@ -240,7 +236,7 @@ func (c *BufferConsumer) AddTrack(media *core.Media, _ *core.Codec, track *core.
 			}
 
 			c.mu.Lock()
-			c.buffer.AddFragment(trackID, packet, false) // audio not marked as keyframe
+			c.buffer.AddPacket(trackID, packet, false) // audio not marked as keyframe
 			c.mu.Unlock()
 		}
 
